@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from bs4 import BeautifulSoup
-from sklearn.model_selection import GroupKFold
+from sklearn.model_selection import KFold
 
 from src.data import (
     ACCESSION_REGEX, DATA_REPO_KEYWORDS, DOI_REGEX, categorize_dataset_id,
@@ -64,7 +64,7 @@ REPO_PREFIXES = {
     "10.3334", "10.4121", "10.23642", "10.17863", "10.17638", "10.13012", "10.11588", "10.15125",
     "10.15131", "10.15482", "10.15485", "10.18434", "10.34973", "10.25422", "10.25921", "10.21942",
     "10.25326", "10.25349", "10.4231", "10.5441", "10.5285", "10.6078", "10.5518", "10.7291",
-    "10.7289", "10.7265", "10.5065", "10.5063", "10.5255", "10.5878", "10.17605",
+    "10.7289", "10.5291", "10.7265", "10.5065", "10.5063", "10.5255", "10.5878", "10.17605",
     "10.25909", "10.26180", "10.5075", "10.7303", "10.17026", "10.34894",
 }
 
@@ -87,8 +87,6 @@ GATED_ACCESSION = [
     (re.compile(r"\bKEGG\b"), re.compile(r"(?<![A-Za-z0-9_])(K\d{5})(?![A-Za-z0-9])")),
     (re.compile(r"\bCATH\b"), re.compile(r"(?<![\d.])([1-6]\.\d{1,3}\.\d{1,4}\.\d{1,4})(?![\d.]*\d)")),
     (re.compile(r"protein atlas", re.I), re.compile(r"(?<![A-Za-z0-9_])((?:HPA|CAB)\d{6})(?![A-Za-z0-9])")),
-    (re.compile(r"genbank|\bENA\b|\bNCBI\b", re.I),
-     re.compile(r"(?<![A-Za-z0-9_])([A-Z]{2}\d{6})(?:\.\d)?(?![A-Za-z0-9])")),
 ]
 
 PDB_TRIGGER = re.compile(
@@ -100,7 +98,7 @@ PDB_CODE = re.compile(r"\s*(?:,|;|and|/|&)?\s*(?:PDB(?:\s*ID)?:?\s*)?([1-9](?=[A
 def _clean_doi(doi: str) -> str:
     doi = re.split(r"(?i)(?:https?:|doi:|&|;|,)", doi)[0]
     doi = re.sub(r"(?<=[^/.])10\.\d{4,5}/.*$", "", doi)
-    doi = doi.rstrip(".:'\"’”*")
+    doi = doi.rstrip(".:/'\"’”*")
     while doi.endswith(")") and doi.count("(") < doi.count(")"):
         doi = doi[:-1].rstrip(".,;:")
     return doi.lower()
@@ -109,6 +107,8 @@ def _clean_doi(doi: str) -> str:
 def find_ids(text: str, article_id: str) -> set:
     if not text:
         return set()
+    text = re.sub(r"[\u200b\u200c\u200d\ufeff\u00ad]", "", text)
+    text = re.sub(r"[\u2010\u2011]", "-", text)
     text = re.sub(r"(10\.\d{4,9}/)\s+", r"\1", text)
     text = re.sub(r"(?i)(10\.\d{4,9}/(?:dryad|zenodo|pangaea|icpsr|dvn|dl)[./]?)\s+(?=[a-z0-9])", r"\1", text)
     own = article_id.replace("_", "/", 1).lower()
@@ -116,7 +116,8 @@ def find_ids(text: str, article_id: str) -> set:
     for m in NEW_DOI_REGEX.finditer(text):
         doi = _clean_doi(m.group(1))
         prefix, _, suffix = doi.partition("/")
-        if prefix in REPO_PREFIXES and len(suffix) >= 2 and not doi.startswith(own):
+        is_review = prefix == "10.5256" and re.search(r"\.r\d+$", doi)
+        if prefix in REPO_PREFIXES and len(suffix) >= 2 and not doi.startswith(own) and not is_review:
             found.add(f"https://doi.org/{doi}")
     no_doi = NEW_DOI_REGEX.sub(" ", text)
     found.update(m.group(1) for m in SAFE_ACCESSION.finditer(no_doi))
@@ -188,21 +189,24 @@ def finding_score(cands: pd.DataFrame, labels: pd.DataFrame) -> dict:
             "Precision": round(hit / max(len(c), 1), 4), "Recall": round(hit / len(t), 4)}
 
 
+def article_folds(labels: pd.DataFrame, seed: int = 42, n_splits: int = 5) -> list:
+    articles = np.array(sorted(labels["article_id"].unique()))
+    folds = KFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    return [set(articles[test]) for _, test in folds.split(articles)]
+
+
 def end_to_end_cv(texts: dict, labels: pd.DataFrame, cands: pd.DataFrame, method: str,
-                  n_splits: int = 5) -> dict:
+                  model_type: str = "logistic", seed: int = 42) -> dict:
     lab = labels.drop_duplicates(["article_id", "dataset_id", "type"])
     lab = lab[lab["article_id"].isin(texts)].reset_index(drop=True)
-    train_rows = build_rows(texts, zip(lab["article_id"], lab["dataset_id"]), method)
-    train_rows["type"] = lab["type"].values
+    rows = build_rows(texts, zip(lab["article_id"], lab["dataset_id"]), method)
+    rows["type"] = lab["type"].values
     preds = []
-    for tr, te in GroupKFold(n_splits=n_splits).split(lab, groups=lab["article_id"]):
-        held_out = set(lab.iloc[te]["article_id"])
+    for held_out in article_folds(labels, seed):
+        train = rows[~rows["article_id"].isin(held_out)]
         test = cands[cands["article_id"].isin(held_out)]
-        if test.empty:
-            continue
-        train = train_rows.iloc[tr]
         prep, _ = preprocess(train)
-        model = train_baseline(prep, train.drop(columns="type"), train["type"], "logistic")
+        model = train_baseline(prep, train.drop(columns="type"), train["type"], model_type)
         preds.append(test[["article_id", "dataset_id"]].assign(type=model.predict(test)))
     return compute_competition_f1(pd.concat(preds), labels)
 
