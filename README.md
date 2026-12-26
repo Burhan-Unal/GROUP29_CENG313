@@ -57,9 +57,15 @@ from src.utils import compute_competition_f1, save_submission
 
 Evaluated via official Kaggle Late Submission (`Internet: Off` offline notebook executing our `src/` pipeline on the hidden test set).
 
-| Milestone | Model | Public Score (Micro F1) | Private Score (Micro F1) | Score Proof |
+| Milestone | Approach | Local Validation F1 | Kaggle Public F1 | Kaggle Private F1 |
 |---|---|---|---|---|
-| **Assignment 1** | Regex Candidate Extraction + Logistic Regression Baseline | `0.32264` | `0.23129` | [Screenshot](submissions/submissions.png) |
-| **Assignment 2** | *Planned: Improved Solution* | *TBD* | *TBD* | — |
+| **Assignment 1** | Baseline Logistic Regression (row-level split / basic regex) | 0.9085 *(leaky)* / 0.197 *(end-to-end)* | 0.32264 | 0.23129 |
+| **Assignment 2** | Improved ID extraction + Two-step Logistic Regression + dual-threshold post-processing | **0.577** *(5-fold article-grouped end-to-end CV)* | **0.50664** | **0.31212** |
 
-![Assignment 1 Late Submission Score](submissions/submissions.png)
+### Kaggle Submission Proof
+* **Assignment 1:** `submissions/submissions.png`
+  
+![Assignment 1 Kaggle Late Submission](submissions/submissions.png)
+* **Assignment 2:** `submissions/submissions2.png`
+
+![Assignment 2 Kaggle Late Submission](submissions/submissions2.png)
