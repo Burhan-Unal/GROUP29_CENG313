@@ -323,7 +323,7 @@ def load_test_candidates(data_dir: str = "data") -> pd.DataFrame:
             if own_doi in raw_doi.lower():
                 continue
             start, end = m.span()
-            snippet = full_text[max(0, start - 200)                                : min(len(full_text), end + 200)]
+            snippet = full_text[max(0, start - 200): min(len(full_text), end + 200)]
             is_repo = bool(
                 re.search(DATA_REPO_KEYWORDS, raw_doi, re.IGNORECASE))
             has_ctx = bool(re.search(
@@ -515,6 +515,77 @@ def article_ids_found(info: dict, aid: str, method: str) -> set:
     return find_ids(info["xml"], aid) | find_ids(info["pdf"], aid)
 
 
+# Section heading patterns (computed once per article for speed)
+REF_HEADING_RE = re.compile(
+    r"\b(references|bibliography|literature cited)\b", re.I)
+DATA_AVAIL_RE = re.compile(
+    r"\b(data availability|availability of data|data accessibility|"
+    r"data deposition|data sharing|open research|code and data availability)\b", re.I
+)
+METHODS_RE = re.compile(
+    r"\b(materials and methods|methods|experimental procedures|methodology)\b", re.I)
+
+# Linguistic cue patterns for Primary vs. Secondary and general dataset context
+PRIMARY_CUE_RE = re.compile(
+    r"\b(we deposited|was deposited|were deposited|have been deposited|has been deposited|"
+    r"deposited in|deposited at|submitted to|generated in this study|newly generated|"
+    r"our data|this study|data generated|available from the dryad|available in zenodo|"
+    r"we generated|we collected|we sequenced|original data)\b", re.I
+)
+SECONDARY_CUE_RE = re.compile(
+    r"\b(downloaded from|obtained from|retrieved from|acquired from|previously published|"
+    r"publicly available|reanalyzed|taken from|collected from|derived from|"
+    r"from the|et al\.|existing data|prior study|reference genome)\b", re.I
+)
+DATA_CONTEXT_RE = re.compile(
+    r"\b(data|dataset|datasets|repository|accession|archive|deposi\w*|record|"
+    r"sequence|sequencing|microarray|rna-seq|proteom\w*|crystal structure|uniprot|kegg|cath|pdb)\b", re.I
+)
+
+
+def _article_section_info(text: str) -> dict:
+    """Finds approximate character boundaries for References, Data Availability, and Methods."""
+    if not text:
+        return {"ref_start": None, "da_spans": [], "method_spans": []}
+    half = len(text) // 2
+    ref_matches = list(REF_HEADING_RE.finditer(text, pos=half))
+    ref_start = ref_matches[-1].start() if ref_matches else None
+    da_spans = [(m.start(), m.end() + 1500)
+                for m in DATA_AVAIL_RE.finditer(text)]
+    method_spans = [(m.start(), m.end() + 4000)
+                    for m in METHODS_RE.finditer(text)]
+    return {"ref_start": ref_start, "da_spans": da_spans, "method_spans": method_spans}
+
+
+def _extract_section_and_span(text: str, dataset_id: str, sec_info: dict) -> dict:
+    """Computes mention span and section membership flags for a candidate dataset ID."""
+    if not text or pd.isna(dataset_id) or str(dataset_id) == "Missing":
+        return {
+            "last_relative_position": np.nan, "mention_span": 0.0,
+            "only_in_references": 0, "in_data_availability": 0, "in_methods": 0,
+        }
+    clean_id = str(dataset_id).replace("https://doi.org/",
+                                       "").replace("http://doi.org/", "").strip()
+    matches = [m.start() for m in re.finditer(
+        re.escape(clean_id.lower()), text.lower())]
+    if not matches:
+        return {
+            "last_relative_position": np.nan, "mention_span": 0.0,
+            "only_in_references": 0, "in_data_availability": 0, "in_methods": 0,
+        }
+    doc_len = max(len(text), 1)
+    first_rel = matches[0] / doc_len
+    last_rel = matches[-1] / doc_len
+    ref_start = sec_info["ref_start"]
+    return {
+        "last_relative_position": round(last_rel, 4),
+        "mention_span": round(last_rel - first_rel, 4),
+        "only_in_references": int(ref_start is not None and all(p > ref_start for p in matches)),
+        "in_data_availability": int(any(s <= p <= e for p in matches for s, e in sec_info["da_spans"])),
+        "in_methods": int(any(s <= p <= e for p in matches for s, e in sec_info["method_spans"])),
+    }
+
+
 def build_rows(texts: dict, pairs, method: str = "new") -> pd.DataFrame:
     stats, rows = {}, []
     for aid, ds in pairs:
@@ -524,18 +595,35 @@ def build_rows(texts: dict, pairs, method: str = "new") -> pd.DataFrame:
         main = (info["xml_plain"] if method ==
                 "old" else info["xml"]) or info["pdf"]
         if aid not in stats:
-            stats[aid] = (float(len(main)), float(len(main.split())))
+            stats[aid] = {
+                "char_len": float(len(main)),
+                "word_cnt": float(len(main.split())),
+                "main_sec": _article_section_info(main),
+                "pdf_sec": _article_section_info(info["pdf"]) if info["pdf"] else None,
+            }
+        active_text = main
+        active_sec = stats[aid]["main_sec"]
         ctx = extract_context_features(main, ds)
         if method == "new" and ctx["mention_count"] == 0 and info["pdf"]:
             ctx = extract_context_features(info["pdf"], ds)
+            active_text = info["pdf"]
+            active_sec = stats[aid]["pdf_sec"]
+
+        sec_feats = _extract_section_and_span(active_text, ds, active_sec)
         rows.append({
             "article_id": aid, "dataset_id": ds, "source_format": info["source_format"],
             "id_type": categorize_dataset_id(ds), "num_pages": info["pages"] or np.nan,
-            "doc_char_length": stats[aid][0], "doc_word_count": stats[aid][1], **ctx,
+            "doc_char_length": stats[aid]["char_len"], "doc_word_count": stats[aid]["word_cnt"],
+            **ctx, **sec_feats,
         })
-    return pd.DataFrame(rows, columns=[
-        "article_id", "dataset_id", "source_format", "id_type", "num_pages", "doc_char_length",
-        "doc_word_count", "mention_count", "relative_position", "context_char_len", "context_text"])
+
+    cols = [
+        "article_id", "dataset_id", "source_format", "id_type", "num_pages",
+        "doc_char_length", "doc_word_count", "mention_count", "relative_position",
+        "context_char_len", "context_text", "last_relative_position", "mention_span",
+        "only_in_references", "in_data_availability", "in_methods",
+    ]
+    return pd.DataFrame(rows, columns=cols)
 
 
 def candidate_table(texts: dict, labels: pd.DataFrame, method: str) -> pd.DataFrame:
@@ -553,11 +641,31 @@ def id_family(dataset_id: str) -> str:
 
 
 def add_features(cands: pd.DataFrame) -> pd.DataFrame:
+    """Adds family-level structural features and linguistic Primary/Secondary cue features."""
     df = cands.copy()
+    if df.empty:
+        for col in ["id_family", "n_same_family", "n_total_cands", "family_share",
+                    "primary_cue_count", "secondary_cue_count", "cue_diff", "has_data_word"]:
+            df[col] = pd.Series(dtype=float)
+        return df
+
     df["id_family"] = df["dataset_id"].map(id_family)
-    counts = df.groupby(["article_id", "id_family"])[
+    fam_counts = df.groupby(["article_id", "id_family"])[
         "dataset_id"].transform("size")
-    df["n_same_family"] = np.log1p(counts)
+    total_counts = df.groupby("article_id")["dataset_id"].transform("size")
+
+    df["n_same_family"] = np.log1p(fam_counts)
+    df["n_total_cands"] = np.log1p(total_counts)
+    df["family_share"] = fam_counts / total_counts.clip(lower=1)
+
+    ctx_series = df["context_text"].fillna("")
+    df["primary_cue_count"] = ctx_series.map(
+        lambda s: len(PRIMARY_CUE_RE.findall(s)))
+    df["secondary_cue_count"] = ctx_series.map(
+        lambda s: len(SECONDARY_CUE_RE.findall(s)))
+    df["cue_diff"] = df["primary_cue_count"] - df["secondary_cue_count"]
+    df["has_data_word"] = ctx_series.map(
+        lambda s: int(bool(DATA_CONTEXT_RE.search(s))))
     return df
 
 
