@@ -85,8 +85,10 @@ def end_to_end_cv(texts: dict, labels: pd.DataFrame, cands: pd.DataFrame, method
         train = rows[~rows["article_id"].isin(held_out)]
         test = cands[cands["article_id"].isin(held_out)]
         prep, _ = preprocess(train)
-        model = train_baseline(prep, train.drop(columns="type"), train["type"], model_type)
-        preds.append(test[["article_id", "dataset_id"]].assign(type=model.predict(test)))
+        model = train_baseline(prep, train.drop(
+            columns="type"), train["type"], model_type)
+        preds.append(test[["article_id", "dataset_id"]
+                          ].assign(type=model.predict(test)))
     return compute_competition_f1(pd.concat(preds), labels)
 
 
@@ -95,14 +97,16 @@ CATEGORICAL = ["id_type", "id_family"]
 
 
 def build_model() -> Pipeline:
-    numeric = Pipeline([("imputer", SimpleImputer(strategy="median")), ("scaler", StandardScaler())])
+    numeric = Pipeline(
+        [("imputer", SimpleImputer(strategy="median")), ("scaler", StandardScaler())])
     features = ColumnTransformer([
         ("num", numeric, NUMERIC),
         ("cat", OneHotEncoder(handle_unknown="ignore", min_frequency=3), CATEGORICAL),
         ("txt", TfidfVectorizer(max_features=1500, ngram_range=(1, 2), sublinear_tf=True,
                                 stop_words="english"), "context_text"),
     ])
-    classifier = LogisticRegression(C=0.3, class_weight="balanced", max_iter=2000)
+    classifier = LogisticRegression(
+        C=0.3, class_weight="balanced", max_iter=2000)
     return Pipeline([("features", features), ("classifier", classifier)])
 
 
@@ -115,6 +119,8 @@ def train_two_step(train: pd.DataFrame) -> tuple:
 
 
 def predict_two_step(models: tuple, cands: pd.DataFrame) -> pd.DataFrame:
+    if cands.empty:
+        return pd.DataFrame(columns=["article_id", "dataset_id", "probability", "type"])
     filter_model, type_model = models
     out = cands[["article_id", "dataset_id"]].copy()
     out["probability"] = filter_model.predict_proba(cands)[:, 1]
@@ -126,7 +132,8 @@ def two_step_cv(data: pd.DataFrame, labels: pd.DataFrame, seed: int = 42) -> pd.
     preds = []
     for held_out in article_folds(labels, seed):
         inside = data["article_id"].isin(held_out)
-        preds.append(predict_two_step(train_two_step(data[~inside]), data[inside]))
+        preds.append(predict_two_step(
+            train_two_step(data[~inside]), data[inside]))
     return pd.concat(preds, ignore_index=True)
 
 

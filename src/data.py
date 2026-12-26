@@ -13,7 +13,10 @@ import numpy as np
 import pandas as pd
 import subprocess
 try:
-    import fitz  # PyMuPDF (local use)
+    try:
+        import pymupdf as fitz  # PyMuPDF >= 1.24 (avoids deprecation warning)
+    except ImportError:
+        import fitz  # Fallback for older PyMuPDF installations
     # Suppress C-level MuPDF error/warning messages from malformed PDF annotations
     fitz.TOOLS.mupdf_display_errors(False)
     if hasattr(fitz.TOOLS, "mupdf_display_warnings"):
@@ -320,7 +323,7 @@ def load_test_candidates(data_dir: str = "data") -> pd.DataFrame:
             if own_doi in raw_doi.lower():
                 continue
             start, end = m.span()
-            snippet = full_text[max(0, start - 200): min(len(full_text), end + 200)]
+            snippet = full_text[max(0, start - 200)                                : min(len(full_text), end + 200)]
             is_repo = bool(
                 re.search(DATA_REPO_KEYWORDS, raw_doi, re.IGNORECASE))
             has_ctx = bool(re.search(
@@ -360,26 +363,32 @@ def load_test_candidates(data_dir: str = "data") -> pd.DataFrame:
 def _read_xml(path: Path) -> tuple[str, str]:
     if not path.exists():
         return "", ""
-    soup = BeautifulSoup(path.read_text(encoding="utf-8", errors="ignore"), "xml")
+    soup = BeautifulSoup(path.read_text(
+        encoding="utf-8", errors="ignore"), "xml")
     plain = soup.get_text(separator=" ", strip=True)
     for tag in soup.find_all(["ext-link", "uri", "self-uri", "ref", "ptr"]):
-        href = tag.get("xlink:href") or tag.get("href") or tag.get("target") or ""
+        href = tag.get("xlink:href") or tag.get(
+            "href") or tag.get("target") or ""
         if "10." in href and href.split("10.", 1)[1].lower() not in tag.get_text().lower():
             tag.append(f" {href} ")
     return plain, soup.get_text(separator=" ", strip=True)
 
 
-def load_texts(data_dir: str = "data", split: str = "train", use_cache: bool = True) -> dict:
+def load_texts(data_dir: str = "data", split: str = "train", use_cache: bool = True, cache_dir: str = None) -> dict:
+    """Loads XML and PDF article texts with optional gzip JSON caching."""
     base = Path(data_dir)
-    cache = base / "cache" / f"{split}_texts.json.gz"
+    cache = (Path(cache_dir) if cache_dir else base /
+             "cache") / f"{split}_texts.json.gz"
     if use_cache and cache.exists():
         with gzip.open(cache, "rt", encoding="utf-8") as f:
             return json.load(f)
 
     xml_dir, pdf_dir = base / split / "XML", base / split / "PDF"
-    ids = sorted({p.stem for p in xml_dir.glob("*.xml")} | {p.stem for p in pdf_dir.glob("*.pdf")})
+    ids = sorted({p.stem for p in xml_dir.glob("*.xml")} |
+                 {p.stem for p in pdf_dir.glob("*.pdf")})
     if not ids:
         raise FileNotFoundError(f"No articles found in {base / split}")
+
     texts = {}
     for i, aid in enumerate(ids, 1):
         xml_path, pdf_path = xml_dir / f"{aid}.xml", pdf_dir / f"{aid}.pdf"
@@ -392,9 +401,15 @@ def load_texts(data_dir: str = "data", split: str = "train", use_cache: bool = T
         }
         if i % 100 == 0 or i == len(ids):
             print(f"  read {i}/{len(ids)} articles", flush=True)
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(cache, "wt", encoding="utf-8") as f:
-        json.dump(texts, f)
+
+    # Only write cache when enabled (prevents Read-only file system errors on Kaggle)
+    if use_cache:
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            with gzip.open(cache, "wt", encoding="utf-8") as f:
+                json.dump(texts, f)
+        except OSError:
+            pass
     return texts
 
 
@@ -410,7 +425,8 @@ REPO_PREFIXES = {
 }
 
 
-NEW_DOI_REGEX = re.compile(r"\b(10\.\d{4,9}/[^\s\"<>|\\^`{}\[\]]+)", re.IGNORECASE)
+NEW_DOI_REGEX = re.compile(
+    r"\b(10\.\d{4,9}/[^\s\"<>|\\^`{}\[\]]+)", re.IGNORECASE)
 
 SAFE_ACCESSION = re.compile(
     r"(?<![A-Za-z0-9_])("
@@ -425,15 +441,19 @@ SAFE_ACCESSION = re.compile(
 GATED_ACCESSION = [
     (re.compile(r"uniprot|swiss-?prot", re.I),
      re.compile(r"(?<![A-Za-z0-9_.-])([OPQ]\d[A-Z0-9]{3}\d|[A-NR-Z]\d[A-Z][A-Z0-9]{2}\d)(?![A-Za-z0-9])")),
-    (re.compile(r"\bKEGG\b"), re.compile(r"(?<![A-Za-z0-9_])(K\d{5})(?![A-Za-z0-9])")),
-    (re.compile(r"\bCATH\b"), re.compile(r"(?<![\d.])([1-6]\.\d{1,3}\.\d{1,4}\.\d{1,4})(?![\d.]*\d)")),
-    (re.compile(r"protein atlas", re.I), re.compile(r"(?<![A-Za-z0-9_])((?:HPA|CAB)\d{6})(?![A-Za-z0-9])")),
+    (re.compile(r"\bKEGG\b"), re.compile(
+        r"(?<![A-Za-z0-9_])(K\d{5})(?![A-Za-z0-9])")),
+    (re.compile(r"\bCATH\b"), re.compile(
+        r"(?<![\d.])([1-6]\.\d{1,3}\.\d{1,4}\.\d{1,4})(?![\d.]*\d)")),
+    (re.compile(r"protein atlas", re.I), re.compile(
+        r"(?<![A-Za-z0-9_])((?:HPA|CAB)\d{6})(?![A-Za-z0-9])")),
 ]
 
 PDB_TRIGGER = re.compile(
     r"(?:\bPDB\b|protein data bank)(?:[\s:,(\-]*(?:ID|IDs|code|codes|entry|entries|accession|accessions|"
     r"number|numbers|no\.?)\b)*[\s:,(#]*", re.I)
-PDB_CODE = re.compile(r"\s*(?:,|;|and|/|&)?\s*(?:PDB(?:\s*ID)?:?\s*)?([1-9](?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{3})(?![A-Za-z0-9])")
+PDB_CODE = re.compile(
+    r"\s*(?:,|;|and|/|&)?\s*(?:PDB(?:\s*ID)?:?\s*)?([1-9](?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{3})(?![A-Za-z0-9])")
 
 
 def _clean_doi(doi: str) -> str:
@@ -451,7 +471,8 @@ def find_ids(text: str, article_id: str) -> set:
     text = re.sub(r"[\u200b\u200c\u200d\ufeff\u00ad]", "", text)
     text = re.sub(r"[\u2010\u2011]", "-", text)
     text = re.sub(r"(10\.\d{4,9}/)\s+", r"\1", text)
-    text = re.sub(r"(?i)(10\.\d{4,9}/(?:dryad|zenodo|pangaea|icpsr|dvn|dl)[./]?)\s+(?=[a-z0-9])", r"\1", text)
+    text = re.sub(
+        r"(?i)(10\.\d{4,9}/(?:dryad|zenodo|pangaea|icpsr|dvn|dl)[./]?)\s+(?=[a-z0-9])", r"\1", text)
     own = article_id.replace("_", "/", 1).lower()
     found = set()
     for m in NEW_DOI_REGEX.finditer(text):
@@ -483,7 +504,8 @@ def find_ids_old(text: str, article_id: str) -> set:
         if re.search(DATA_REPO_KEYWORDS, raw, re.I) or re.search(
                 r"\b(data|dataset|repository|deposited|available|supplementary)\b", snippet, re.I):
             found.add(f"https://doi.org/{raw}")
-    found.update(m.group(1).strip().rstrip(".,;)]}'\"") for m in ACCESSION_REGEX.finditer(text))
+    found.update(m.group(1).strip().rstrip(".,;)]}'\"")
+                 for m in ACCESSION_REGEX.finditer(text))
     return found
 
 
@@ -499,7 +521,8 @@ def build_rows(texts: dict, pairs, method: str = "new") -> pd.DataFrame:
         info = texts.get(aid)
         if info is None:
             continue
-        main = (info["xml_plain"] if method == "old" else info["xml"]) or info["pdf"]
+        main = (info["xml_plain"] if method ==
+                "old" else info["xml"]) or info["pdf"]
         if aid not in stats:
             stats[aid] = (float(len(main)), float(len(main.split())))
         ctx = extract_context_features(main, ds)
@@ -532,14 +555,17 @@ def id_family(dataset_id: str) -> str:
 def add_features(cands: pd.DataFrame) -> pd.DataFrame:
     df = cands.copy()
     df["id_family"] = df["dataset_id"].map(id_family)
-    counts = df.groupby(["article_id", "id_family"])["dataset_id"].transform("size")
+    counts = df.groupby(["article_id", "id_family"])[
+        "dataset_id"].transform("size")
     df["n_same_family"] = np.log1p(counts)
     return df
 
 
 def add_targets(cands: pd.DataFrame, labels: pd.DataFrame) -> pd.DataFrame:
     valid = labels[labels["type"].isin(["Primary", "Secondary"])]
-    answers = {(a, d): t for a, d, t in zip(valid["article_id"], valid["dataset_id"], valid["type"])}
+    answers = {(a, d): t for a, d, t in zip(
+        valid["article_id"], valid["dataset_id"], valid["type"])}
     df = cands.copy()
-    df["type"] = [answers.get(pair, "Not_Dataset") for pair in zip(df["article_id"], df["dataset_id"])]
+    df["type"] = [answers.get(pair, "Not_Dataset")
+                  for pair in zip(df["article_id"], df["dataset_id"])]
     return df
