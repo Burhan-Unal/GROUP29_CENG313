@@ -92,50 +92,118 @@ def end_to_end_cv(texts: dict, labels: pd.DataFrame, cands: pd.DataFrame, method
     return compute_competition_f1(pd.concat(preds), labels)
 
 
-NUMERIC = ["mention_count", "relative_position", "n_same_family"]
+NUMERIC = [
+    "mention_count", "relative_position", "last_relative_position", "mention_span",
+    "context_char_len", "n_same_family", "n_total_cands", "family_share",
+    "only_in_references", "in_data_availability", "in_methods",
+    "primary_cue_count", "secondary_cue_count", "cue_diff", "has_data_word",
+]
 CATEGORICAL = ["id_type", "id_family"]
 
 
-def build_model() -> Pipeline:
-    numeric = Pipeline(
-        [("imputer", SimpleImputer(strategy="median")), ("scaler", StandardScaler())])
+def build_model(C: float = 0.5, class_weight="balanced", stop_words=None,
+                max_features: int = 3000, ngram_range: tuple = (1, 3)) -> Pipeline:
+    """Builds a hybrid tabular + TF-IDF Logistic Regression pipeline."""
+    numeric = Pipeline([
+        ("imputer", SimpleImputer(strategy="median")),
+        ("scaler", StandardScaler()),
+    ])
     features = ColumnTransformer([
         ("num", numeric, NUMERIC),
         ("cat", OneHotEncoder(handle_unknown="ignore", min_frequency=3), CATEGORICAL),
-        ("txt", TfidfVectorizer(max_features=1500, ngram_range=(1, 2), sublinear_tf=True,
-                                stop_words="english"), "context_text"),
+        ("txt", TfidfVectorizer(
+            max_features=max_features,
+            ngram_range=ngram_range,
+            min_df=2,
+            sublinear_tf=True,
+            stop_words=stop_words,
+        ), "context_text"),
     ])
     classifier = LogisticRegression(
-        C=0.3, class_weight="balanced", max_iter=2000)
+        C=C, class_weight=class_weight, max_iter=2000)
     return Pipeline([("features", features), ("classifier", classifier)])
 
 
-def train_two_step(train: pd.DataFrame) -> tuple:
+def train_two_step(train: pd.DataFrame, filter_c: float = 0.5, type_c: float = 0.5,
+                   type_class_weight=None, stop_words=None) -> tuple:
+    """Trains stage-1 dataset filter and stage-2 Primary/Secondary classifier."""
     is_dataset = train["type"] != "Not_Dataset"
-    filter_model = build_model().fit(train, is_dataset)
+    filter_model = build_model(
+        C=filter_c, class_weight="balanced", stop_words=stop_words
+    ).fit(train, is_dataset)
+
     real = train[is_dataset]
-    type_model = build_model().fit(real, real["type"])
+    type_model = build_model(
+        C=type_c, class_weight=type_class_weight, stop_words=stop_words
+    ).fit(real, real["type"])
     return filter_model, type_model
 
 
 def predict_two_step(models: tuple, cands: pd.DataFrame) -> pd.DataFrame:
+    """Predicts dataset probability and Primary probability for each candidate."""
     if cands.empty:
-        return pd.DataFrame(columns=["article_id", "dataset_id", "probability", "type"])
+        return pd.DataFrame(columns=[
+            "article_id", "dataset_id", "id_family", "probability", "prob_primary", "type"
+        ])
     filter_model, type_model = models
-    out = cands[["article_id", "dataset_id"]].copy()
+    cols = ["article_id", "dataset_id"] + \
+        (["id_family"] if "id_family" in cands.columns else [])
+    out = cands[cols].copy()
+
     out["probability"] = filter_model.predict_proba(cands)[:, 1]
-    out["type"] = type_model.predict(cands)
+    primary_idx = list(type_model.classes_).index("Primary")
+    out["prob_primary"] = type_model.predict_proba(cands)[:, primary_idx]
+    out["type"] = np.where(out["prob_primary"] >= 0.5, "Primary", "Secondary")
     return out
 
 
-def two_step_cv(data: pd.DataFrame, labels: pd.DataFrame, seed: int = 42) -> pd.DataFrame:
+def two_step_cv(data: pd.DataFrame, labels: pd.DataFrame, seed: int = 42, **train_kwargs) -> pd.DataFrame:
+    """Runs 5-fold article-grouped cross-validation for the two-step pipeline."""
     preds = []
     for held_out in article_folds(labels, seed):
         inside = data["article_id"].isin(held_out)
-        preds.append(predict_two_step(
-            train_two_step(data[~inside]), data[inside]))
+        models = train_two_step(data[~inside], **train_kwargs)
+        preds.append(predict_two_step(models, data[inside]))
     return pd.concat(preds, ignore_index=True)
 
 
-def score_at(preds: pd.DataFrame, labels: pd.DataFrame, threshold: float = 0.3) -> dict:
-    return compute_competition_f1(preds[preds["probability"] >= threshold], labels)
+def apply_thresholds(preds: pd.DataFrame, threshold: float = 0.3,
+                     primary_threshold: float = 0.5, group_blend: float = 0.0) -> pd.DataFrame:
+    """Filters candidates and applies optional article+family probability smoothing."""
+    kept = preds[preds["probability"] >= threshold].copy()
+    if kept.empty:
+        return kept
+    if group_blend > 0.0 and "id_family" in kept.columns:
+        group_mean = kept.groupby(["article_id", "id_family"])[
+            "prob_primary"].transform("mean")
+        p_final = (1.0 - group_blend) * \
+            kept["prob_primary"] + group_blend * group_mean
+    else:
+        p_final = kept["prob_primary"]
+    kept["type"] = np.where(
+        p_final >= primary_threshold, "Primary", "Secondary")
+    return kept
+
+
+def score_at(preds: pd.DataFrame, labels: pd.DataFrame, threshold: float = 0.3,
+             primary_threshold: float = 0.5, group_blend: float = 0.0) -> dict:
+    """Computes official competition Micro F1 at given stage-1 and stage-2 thresholds."""
+    kept = apply_thresholds(preds, threshold, primary_threshold, group_blend)
+    return compute_competition_f1(kept, labels)
+
+
+def tune_thresholds(preds: pd.DataFrame, labels: pd.DataFrame,
+                    filter_grid=None, primary_grid=None, group_blend: float = 0.0) -> dict:
+    """Grid-searches stage-1 filter and stage-2 Primary thresholds on OOF predictions."""
+    filter_grid = filter_grid or [round(x, 2)
+                                  for x in np.arange(0.20, 0.65, 0.05)]
+    primary_grid = primary_grid or [
+        round(x, 2) for x in np.arange(0.35, 0.70, 0.05)]
+    best = {"F1": -1.0, "threshold": 0.3, "primary_threshold": 0.5}
+    for t_f in filter_grid:
+        for t_p in primary_grid:
+            res = score_at(preds, labels, threshold=t_f,
+                           primary_threshold=t_p, group_blend=group_blend)
+            if res["F1"] > best["F1"]:
+                best = {**res, "threshold": t_f, "primary_threshold": t_p}
+    return best
