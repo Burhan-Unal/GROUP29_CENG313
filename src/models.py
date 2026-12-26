@@ -9,6 +9,12 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.dummy import DummyClassifier
 from sklearn.tree import DecisionTreeClassifier
 from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import HistGradientBoostingClassifier
+try:
+    from lightgbm import LGBMClassifier
+    HAS_LGBM = True
+except ImportError:
+    HAS_LGBM = False
 from src.data import build_rows, preprocess
 from src.utils import compute_competition_f1
 
@@ -207,3 +213,191 @@ def tune_thresholds(preds: pd.DataFrame, labels: pd.DataFrame,
             if res["F1"] > best["F1"]:
                 best = {**res, "threshold": t_f, "primary_threshold": t_p}
     return best
+
+
+LINEAR_NUMERIC = [
+    "mention_count", "relative_position", "n_same_family",
+    "only_in_references", "in_data_availability",
+]
+
+
+def _article_weights(df: pd.DataFrame) -> np.ndarray:
+    """Inverse-sqrt weighting so articles with 20+ candidates do not dominate the loss."""
+    cnt = df.groupby("article_id")["dataset_id"].transform("size").values
+    w = 1.0 / np.sqrt(cnt)
+    return w / w.mean()
+
+
+def _fit_family_keep_set(df: pd.DataFrame, min_articles: int) -> set:
+    """Returns id_family values appearing in at least min_articles distinct articles."""
+    art_cnt = df.groupby("id_family")["article_id"].nunique()
+    return set(art_cnt[art_cnt >= min_articles].index)
+
+
+def _apply_family_prune(df: pd.DataFrame, keep_set: set) -> pd.DataFrame:
+    out = df.copy()
+    out["id_family_pruned"] = out["id_family"].where(
+        out["id_family"].isin(keep_set), "OTHER")
+    return out
+
+
+def _build_pruned_linear(C: float = 0.3, class_weight="balanced",
+                         stop_words="english", max_features: int = 1500) -> Pipeline:
+    """Compact linear pipeline using article-pruned families and un-diluted TF-IDF."""
+    num_pipe = Pipeline([
+        ("imputer", SimpleImputer(strategy="median")),
+        ("scaler", StandardScaler()),
+    ])
+    feats = ColumnTransformer([
+        ("num", num_pipe, LINEAR_NUMERIC),
+        ("cat", OneHotEncoder(handle_unknown="ignore"),
+         ["id_type", "id_family_pruned"]),
+        ("txt", TfidfVectorizer(
+            max_features=max_features, ngram_range=(1, 2),
+            min_df=2, sublinear_tf=True, stop_words=stop_words,
+        ), "context_text"),
+    ])
+    clf = LogisticRegression(C=C, class_weight=class_weight, max_iter=2000)
+    return Pipeline([("features", feats), ("classifier", clf)])
+
+
+def _fit_text_meta(train_df: pd.DataFrame, y_bin: np.ndarray,
+                   stop_words=None, C: float = 0.3, seed: int = 42) -> tuple:
+    """Produces leak-free inner-CV text probabilities and fits a full text model for test inference."""
+    articles = np.array(sorted(train_df["article_id"].unique()))
+    kf = KFold(n_splits=3, shuffle=True, random_state=seed)
+    oof = np.zeros(len(train_df))
+    texts_arr = train_df["context_text"].fillna("").values
+
+    for _, va_idx in kf.split(articles):
+        va_mask = train_df["article_id"].isin(set(articles[va_idx])).values
+        tr_mask = ~va_mask
+        vec = TfidfVectorizer(max_features=2000, ngram_range=(1, 2), min_df=2,
+                              sublinear_tf=True, stop_words=stop_words)
+        X_tr = vec.fit_transform(texts_arr[tr_mask])
+        X_va = vec.transform(texts_arr[va_mask])
+        clf = LogisticRegression(
+            C=C, class_weight="balanced", max_iter=1000).fit(X_tr, y_bin[tr_mask])
+        oof[va_mask] = clf.predict_proba(X_va)[:, 1]
+
+    vec_full = TfidfVectorizer(max_features=2000, ngram_range=(1, 2), min_df=2,
+                               sublinear_tf=True, stop_words=stop_words)
+    X_all = vec_full.fit_transform(texts_arr)
+    clf_full = LogisticRegression(
+        C=C, class_weight="balanced", max_iter=1000).fit(X_all, y_bin)
+    return oof, vec_full, clf_full
+
+
+def _make_tree_clf(seed: int = 42):
+    if HAS_LGBM:
+        return LGBMClassifier(
+            n_estimators=120, learning_rate=0.05, num_leaves=15,
+            min_child_samples=15, subsample=0.8, colsample_bytree=0.8,
+            class_weight="balanced", random_state=seed, verbose=-1,
+        )
+    return HistGradientBoostingClassifier(
+        max_iter=120, learning_rate=0.05, max_leaf_nodes=15,
+        min_samples_leaf=15, l2_regularization=2.0, random_state=seed,
+    )
+
+
+def _fit_tree_stage(train_df: pd.DataFrame, y_bin: np.ndarray,
+                    stop_words=None, use_weights: bool = True, seed: int = 42) -> dict:
+    """Fits a hybrid tabular + text-OOF tree model for a single stage."""
+    oof_txt, vec_full, clf_full = _fit_text_meta(
+        train_df, y_bin, stop_words=stop_words, C=0.3, seed=seed)
+    X_df = train_df[NUMERIC + ["id_type", "id_family_pruned"]].copy()
+    X_df["text_prob"] = oof_txt
+
+    pre = ColumnTransformer([
+        ("num", SimpleImputer(strategy="median"), NUMERIC + ["text_prob"]),
+        ("cat", OneHotEncoder(handle_unknown="ignore",
+         sparse_output=False), ["id_type", "id_family_pruned"]),
+    ])
+    X_mat = pre.fit_transform(X_df)
+    tree = _make_tree_clf(seed)
+    if use_weights:
+        tree.fit(X_mat, y_bin, sample_weight=_article_weights(train_df))
+    else:
+        tree.fit(X_mat, y_bin)
+    return {"vec": vec_full, "txt_clf": clf_full, "pre": pre, "tree": tree}
+
+
+def _predict_tree_stage(stage: dict, cands_df: pd.DataFrame) -> np.ndarray:
+    txt_prob = stage["txt_clf"].predict_proba(
+        stage["vec"].transform(cands_df["context_text"].fillna(""))
+    )[:, 1]
+    X_df = cands_df[NUMERIC + ["id_type", "id_family_pruned"]].copy()
+    X_df["text_prob"] = txt_prob
+    return stage["tree"].predict_proba(stage["pre"].transform(X_df))[:, 1]
+
+
+def train_ensemble(train: pd.DataFrame, min_art_filter: int = 3, min_art_type: int = 5,
+                   use_weights: bool = True, seed: int = 42) -> dict:
+    """Trains two-step article-weighted Pruned Linear + LightGBM ensemble."""
+    # Stage 1: Filter (Dataset vs Not_Dataset)
+    keep_f = _fit_family_keep_set(train, min_art_filter)
+    tr_f = _apply_family_prune(train, keep_f)
+    y_f = (tr_f["type"] != "Not_Dataset").astype(int).values
+
+    lin_f = _build_pruned_linear(
+        C=0.3, class_weight="balanced", stop_words="english")
+    fit_kw_f = {"classifier__sample_weight": _article_weights(
+        tr_f)} if use_weights else {}
+    lin_f.fit(tr_f, y_f, **fit_kw_f)
+    tree_f = _fit_tree_stage(
+        tr_f, y_f, stop_words="english", use_weights=use_weights, seed=seed)
+
+    # Stage 2: Type (Primary vs Secondary)
+    real = train[train["type"] != "Not_Dataset"]
+    keep_t = _fit_family_keep_set(real, min_art_type)
+    tr_t = _apply_family_prune(real, keep_t)
+    y_t = (tr_t["type"] == "Primary").astype(int).values
+
+    lin_t = _build_pruned_linear(
+        C=0.3, class_weight="balanced", stop_words=None)
+    fit_kw_t = {"classifier__sample_weight": _article_weights(
+        tr_t)} if use_weights else {}
+    lin_t.fit(tr_t, y_t, **fit_kw_t)
+    tree_t = _fit_tree_stage(tr_t, y_t, stop_words=None,
+                             use_weights=use_weights, seed=seed)
+
+    return {
+        "keep_f": keep_f, "lin_f": lin_f, "tree_f": tree_f,
+        "keep_t": keep_t, "lin_t": lin_t, "tree_t": tree_t,
+    }
+
+
+def predict_ensemble(models: dict, cands: pd.DataFrame, linear_weight: float = 0.6) -> pd.DataFrame:
+    """Predicts blended dataset and Primary probabilities from the Linear + Tree ensemble."""
+    if cands.empty:
+        return pd.DataFrame(columns=[
+            "article_id", "dataset_id", "id_family", "probability", "prob_primary", "type"
+        ])
+    te_f = _apply_family_prune(cands, models["keep_f"])
+    te_t = _apply_family_prune(cands, models["keep_t"])
+
+    p_f = linear_weight * models["lin_f"].predict_proba(te_f)[:, 1] + (
+        1.0 - linear_weight) * _predict_tree_stage(models["tree_f"], te_f)
+    p_t = linear_weight * models["lin_t"].predict_proba(te_t)[:, 1] + (
+        1.0 - linear_weight) * _predict_tree_stage(models["tree_t"], te_t)
+
+    cols = ["article_id", "dataset_id"] + \
+        (["id_family"] if "id_family" in cands.columns else [])
+    out = cands[cols].copy()
+    out["probability"] = p_f
+    out["prob_primary"] = p_t
+    out["type"] = np.where(p_t >= 0.5, "Primary", "Secondary")
+    return out
+
+
+def ensemble_cv(data: pd.DataFrame, labels: pd.DataFrame, seed: int = 42,
+                linear_weight: float = 0.6, **train_kwargs) -> pd.DataFrame:
+    """Runs 5-fold article-grouped CV for the Linear + LightGBM ensemble."""
+    preds = []
+    for held_out in article_folds(labels, seed):
+        inside = data["article_id"].isin(held_out)
+        models = train_ensemble(data[~inside], seed=seed, **train_kwargs)
+        preds.append(predict_ensemble(
+            models, data[inside], linear_weight=linear_weight))
+    return pd.concat(preds, ignore_index=True)

@@ -1,0 +1,10 @@
+numpy
+pandas
+scikit-learn
+lightgbm
+beautifulsoup4
+lxml
+pymupdf
+pypdf
+matplotlib
+seaborn
