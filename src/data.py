@@ -360,6 +360,7 @@ def load_test_candidates(data_dir: str = "data") -> pd.DataFrame:
     return pd.DataFrame(records, columns=cols)
 
 
+# Read XML text, keep DOIs hidden in links
 def _read_xml(path: Path) -> tuple[str, str]:
     if not path.exists():
         return "", ""
@@ -413,6 +414,7 @@ def load_texts(data_dir: str = "data", split: str = "train", use_cache: bool = T
     return texts
 
 
+# DOI prefixes of data repositories
 REPO_PREFIXES = {
     "10.5061", "10.5281", "10.1594", "10.7910", "10.17632", "10.25386", "10.25387", "10.11583",
     "10.15468", "10.5066", "10.3886", "10.5256", "10.7937", "10.6073", "10.17882", "10.5067",
@@ -428,6 +430,7 @@ REPO_PREFIXES = {
 NEW_DOI_REGEX = re.compile(
     r"\b(10\.\d{4,9}/[^\s\"<>|\\^`{}\[\]]+)", re.IGNORECASE)
 
+# ID formats that are clear on their own
 SAFE_ACCESSION = re.compile(
     r"(?<![A-Za-z0-9_])("
     r"GSE\d{3,8}|GSM\d{4,8}|E-(?:GEOD|MTAB|PROT|MEXP|TABM|MTAX)-\d{1,6}|"
@@ -438,6 +441,7 @@ SAFE_ACCESSION = re.compile(
     r")(?![A-Za-z0-9])"
 )
 
+# Short IDs, accepted only if the database name is in the article
 GATED_ACCESSION = [
     (re.compile(r"uniprot|swiss-?prot", re.I),
      re.compile(r"(?<![A-Za-z0-9_.-])([OPQ]\d[A-Z0-9]{3}\d|[A-NR-Z]\d[A-Z][A-Z0-9]{2}\d)(?![A-Za-z0-9])")),
@@ -449,6 +453,7 @@ GATED_ACCESSION = [
         r"(?<![A-Za-z0-9_])((?:HPA|CAB)\d{6})(?![A-Za-z0-9])")),
 ]
 
+# Protein Data Bank codes
 PDB_TRIGGER = re.compile(
     r"(?:\bPDB\b|protein data bank)(?:[\s:,(\-]*(?:ID|IDs|code|codes|entry|entries|accession|accessions|"
     r"number|numbers|no\.?)\b)*[\s:,(#]*", re.I)
@@ -456,6 +461,7 @@ PDB_CODE = re.compile(
     r"\s*(?:,|;|and|/|&)?\s*(?:PDB(?:\s*ID)?:?\s*)?([1-9](?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{3})(?![A-Za-z0-9])")
 
 
+# Fix broken DOI endings
 def _clean_doi(doi: str) -> str:
     doi = re.split(r"(?i)(?:https?:|doi:|&|;|,)", doi)[0]
     doi = re.sub(r"(?<=[^/.])10\.\d{4,5}/.*$", "", doi)
@@ -465,6 +471,7 @@ def _clean_doi(doi: str) -> str:
     return doi.lower()
 
 
+# New rules: find dataset IDs in the text
 def find_ids(text: str, article_id: str) -> set:
     if not text:
         return set()
@@ -494,6 +501,7 @@ def find_ids(text: str, article_id: str) -> set:
     return found
 
 
+# Assignment 1 rules, kept for comparison
 def find_ids_old(text: str, article_id: str) -> set:
     own, found = article_id.replace("_", "/").lower(), set()
     for m in DOI_REGEX.finditer(text):
@@ -509,6 +517,7 @@ def find_ids_old(text: str, article_id: str) -> set:
     return found
 
 
+# Use old or new rules for one article
 def article_ids_found(info: dict, aid: str, method: str) -> set:
     if method == "old":
         return find_ids_old(info["xml_plain"] or info["pdf"], aid)
@@ -586,6 +595,7 @@ def _extract_section_and_span(text: str, dataset_id: str, sec_info: dict) -> dic
     }
 
 
+# Build features for each ID
 def build_rows(texts: dict, pairs, method: str = "new") -> pd.DataFrame:
     stats, rows = {}, []
     for aid, ds in pairs:
@@ -626,12 +636,14 @@ def build_rows(texts: dict, pairs, method: str = "new") -> pd.DataFrame:
     return pd.DataFrame(rows, columns=cols)
 
 
+# All IDs found in the labelled articles
 def candidate_table(texts: dict, labels: pd.DataFrame, method: str) -> pd.DataFrame:
     pairs = [(aid, ds) for aid in sorted(labels["article_id"].unique()) if aid in texts
              for ds in sorted(article_ids_found(texts[aid], aid, method))]
     return build_rows(texts, pairs, method)
 
 
+# Type of ID, e.g. GSE or 10.5061
 def id_family(dataset_id: str) -> str:
     doi = re.match(r"https://doi\.org/(10\.\d+)", dataset_id)
     if doi:
@@ -669,6 +681,7 @@ def add_features(cands: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+# Add the correct answer to each ID
 def add_targets(cands: pd.DataFrame, labels: pd.DataFrame) -> pd.DataFrame:
     valid = labels[labels["type"].isin(["Primary", "Secondary"])]
     answers = {(a, d): t for a, d, t in zip(

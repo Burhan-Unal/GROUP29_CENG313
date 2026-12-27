@@ -65,6 +65,7 @@ def evaluate_model(model_pipeline, X_eval: pd.DataFrame, y_eval: pd.Series) -> d
     return compute_competition_f1(pred_df, true_df)
 
 
+# How many real IDs were found
 def finding_score(cands: pd.DataFrame, labels: pd.DataFrame) -> dict:
     true = labels[labels["type"].isin(["Primary", "Secondary"])]
     t = set(zip(true["article_id"], true["dataset_id"]))
@@ -74,12 +75,14 @@ def finding_score(cands: pd.DataFrame, labels: pd.DataFrame) -> dict:
             "Precision": round(hit / max(len(c), 1), 4), "Recall": round(hit / len(t), 4)}
 
 
+# Split by article, not by row
 def article_folds(labels: pd.DataFrame, seed: int = 42, n_splits: int = 5) -> list:
     articles = np.array(sorted(labels["article_id"].unique()))
     folds = KFold(n_splits=n_splits, shuffle=True, random_state=seed)
     return [set(articles[test]) for _, test in folds.split(articles)]
 
 
+# Kaggle-like test: find IDs, then classify
 def end_to_end_cv(texts: dict, labels: pd.DataFrame, cands: pd.DataFrame, method: str,
                   model_type: str = "logistic", seed: int = 42) -> dict:
     lab = labels.drop_duplicates(["article_id", "dataset_id", "type"])
@@ -234,6 +237,7 @@ def _fit_family_keep_set(df: pd.DataFrame, min_articles: int) -> set:
     return set(art_cnt[art_cnt >= min_articles].index)
 
 
+# Replace rare ID families with OTHER
 def _apply_family_prune(df: pd.DataFrame, keep_set: set) -> pd.DataFrame:
     out = df.copy()
     out["id_family_pruned"] = out["id_family"].where(
@@ -288,6 +292,7 @@ def _fit_text_meta(train_df: pd.DataFrame, y_bin: np.ndarray,
     return oof, vec_full, clf_full
 
 
+# LightGBM, or sklearn version if not installed
 def _make_tree_clf(seed: int = 42):
     if HAS_LGBM:
         return LGBMClassifier(
@@ -323,6 +328,7 @@ def _fit_tree_stage(train_df: pd.DataFrame, y_bin: np.ndarray,
     return {"vec": vec_full, "txt_clf": clf_full, "pre": pre, "tree": tree}
 
 
+# Tree model probabilities
 def _predict_tree_stage(stage: dict, cands_df: pd.DataFrame) -> np.ndarray:
     txt_prob = stage["txt_clf"].predict_proba(
         stage["vec"].transform(cands_df["context_text"].fillna(""))
