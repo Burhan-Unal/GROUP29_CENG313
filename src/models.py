@@ -70,6 +70,7 @@ def finding_score(cands: pd.DataFrame, labels: pd.DataFrame) -> dict:
     true = labels[labels["type"].isin(["Primary", "Secondary"])]
     t = set(zip(true["article_id"], true["dataset_id"]))
     c = set(zip(cands["article_id"], cands["dataset_id"]))
+    # IDs in both lists
     hit = len(t & c)
     return {"Found": len(c), "Correct": hit, "Missed": len(t) - hit,
             "Precision": round(hit / max(len(c), 1), 4), "Recall": round(hit / len(t), 4)}
@@ -89,6 +90,7 @@ def end_to_end_cv(texts: dict, labels: pd.DataFrame, cands: pd.DataFrame, method
     lab = lab[lab["article_id"].isin(texts)].reset_index(drop=True)
     rows = build_rows(texts, zip(lab["article_id"], lab["dataset_id"]), method)
     rows["type"] = lab["type"].values
+    # train on 4 parts, test on 1
     preds = []
     for held_out in article_folds(labels, seed):
         train = rows[~rows["article_id"].isin(held_out)]
@@ -101,6 +103,7 @@ def end_to_end_cv(texts: dict, labels: pd.DataFrame, cands: pd.DataFrame, method
     return compute_competition_f1(pd.concat(preds), labels)
 
 
+# model inputs
 NUMERIC = [
     "mention_count", "relative_position", "last_relative_position", "mention_span",
     "context_char_len", "n_same_family", "n_total_cands", "family_share",
@@ -113,10 +116,12 @@ CATEGORICAL = ["id_type", "id_family"]
 def build_model(C: float = 0.5, class_weight="balanced", stop_words=None,
                 max_features: int = 3000, ngram_range: tuple = (1, 3)) -> Pipeline:
     """Builds a hybrid tabular + TF-IDF Logistic Regression pipeline."""
+    # numbers
     numeric = Pipeline([
         ("imputer", SimpleImputer(strategy="median")),
         ("scaler", StandardScaler()),
     ])
+    # numbers + categories + text
     features = ColumnTransformer([
         ("num", numeric, NUMERIC),
         ("cat", OneHotEncoder(handle_unknown="ignore", min_frequency=3), CATEGORICAL),
@@ -137,10 +142,12 @@ def train_two_step(train: pd.DataFrame, filter_c: float = 0.5, type_c: float = 0
                    type_class_weight=None, stop_words=None) -> tuple:
     """Trains stage-1 dataset filter and stage-2 Primary/Secondary classifier."""
     is_dataset = train["type"] != "Not_Dataset"
+    # step 1: dataset or not
     filter_model = build_model(
         C=filter_c, class_weight="balanced", stop_words=stop_words
     ).fit(train, is_dataset)
 
+    # step 2: Primary or Secondary
     real = train[is_dataset]
     type_model = build_model(
         C=type_c, class_weight=type_class_weight, stop_words=stop_words
@@ -169,6 +176,7 @@ def predict_two_step(models: tuple, cands: pd.DataFrame) -> pd.DataFrame:
 def two_step_cv(data: pd.DataFrame, labels: pd.DataFrame, seed: int = 42, **train_kwargs) -> pd.DataFrame:
     """Runs 5-fold article-grouped cross-validation for the two-step pipeline."""
     preds = []
+    # train on 4 parts, test on 1
     for held_out in article_folds(labels, seed):
         inside = data["article_id"].isin(held_out)
         models = train_two_step(data[~inside], **train_kwargs)
@@ -179,9 +187,11 @@ def two_step_cv(data: pd.DataFrame, labels: pd.DataFrame, seed: int = 42, **trai
 def apply_thresholds(preds: pd.DataFrame, threshold: float = 0.3,
                      primary_threshold: float = 0.5, group_blend: float = 0.0) -> pd.DataFrame:
     """Filters candidates and applies optional article+family probability smoothing."""
+    # remove low probability IDs
     kept = preds[preds["probability"] >= threshold].copy()
     if kept.empty:
         return kept
+    # mix with the group average
     if group_blend > 0.0 and "id_family" in kept.columns:
         group_mean = kept.groupby(["article_id", "id_family"])[
             "prob_primary"].transform("mean")
@@ -209,6 +219,7 @@ def tune_thresholds(preds: pd.DataFrame, labels: pd.DataFrame,
     primary_grid = primary_grid or [
         round(x, 2) for x in np.arange(0.35, 0.70, 0.05)]
     best = {"F1": -1.0, "threshold": 0.3, "primary_threshold": 0.5}
+    # try all pairs, keep the best
     for t_f in filter_grid:
         for t_p in primary_grid:
             res = score_at(preds, labels, threshold=t_f,
@@ -218,6 +229,7 @@ def tune_thresholds(preds: pd.DataFrame, labels: pd.DataFrame,
     return best
 
 
+# fewer inputs for the linear model
 LINEAR_NUMERIC = [
     "mention_count", "relative_position", "n_same_family",
     "only_in_references", "in_data_availability",
@@ -319,6 +331,7 @@ def _fit_tree_stage(train_df: pd.DataFrame, y_bin: np.ndarray,
         ("cat", OneHotEncoder(handle_unknown="ignore",
          sparse_output=False), ["id_type", "id_family_pruned"]),
     ])
+    # train the tree model
     X_mat = pre.fit_transform(X_df)
     tree = _make_tree_clf(seed)
     if use_weights:
@@ -383,6 +396,7 @@ def predict_ensemble(models: dict, cands: pd.DataFrame, linear_weight: float = 0
     te_f = _apply_family_prune(cands, models["keep_f"])
     te_t = _apply_family_prune(cands, models["keep_t"])
 
+    # 60% linear + 40% tree
     p_f = linear_weight * models["lin_f"].predict_proba(te_f)[:, 1] + (
         1.0 - linear_weight) * _predict_tree_stage(models["tree_f"], te_f)
     p_t = linear_weight * models["lin_t"].predict_proba(te_t)[:, 1] + (
@@ -391,6 +405,7 @@ def predict_ensemble(models: dict, cands: pd.DataFrame, linear_weight: float = 0
     cols = ["article_id", "dataset_id"] + \
         (["id_family"] if "id_family" in cands.columns else [])
     out = cands[cols].copy()
+    # final result
     out["probability"] = p_f
     out["prob_primary"] = p_t
     out["type"] = np.where(p_t >= 0.5, "Primary", "Secondary")
@@ -401,6 +416,7 @@ def ensemble_cv(data: pd.DataFrame, labels: pd.DataFrame, seed: int = 42,
                 linear_weight: float = 0.6, **train_kwargs) -> pd.DataFrame:
     """Runs 5-fold article-grouped CV for the Linear + LightGBM ensemble."""
     preds = []
+    # train on 4 parts, test on 1
     for held_out in article_folds(labels, seed):
         inside = data["article_id"].isin(held_out)
         models = train_ensemble(data[~inside], seed=seed, **train_kwargs)

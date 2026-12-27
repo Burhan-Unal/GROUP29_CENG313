@@ -366,7 +366,9 @@ def _read_xml(path: Path) -> tuple[str, str]:
         return "", ""
     soup = BeautifulSoup(path.read_text(
         encoding="utf-8", errors="ignore"), "xml")
+    # plain text
     plain = soup.get_text(separator=" ", strip=True)
+    # add hidden links
     for tag in soup.find_all(["ext-link", "uri", "self-uri", "ref", "ptr"]):
         href = tag.get("xlink:href") or tag.get(
             "href") or tag.get("target") or ""
@@ -380,10 +382,12 @@ def load_texts(data_dir: str = "data", split: str = "train", use_cache: bool = T
     base = Path(data_dir)
     cache = (Path(cache_dir) if cache_dir else base /
              "cache") / f"{split}_texts.json.gz"
+    # use saved texts if they exist
     if use_cache and cache.exists():
         with gzip.open(cache, "rt", encoding="utf-8") as f:
             return json.load(f)
 
+    # list all articles
     xml_dir, pdf_dir = base / split / "XML", base / split / "PDF"
     ids = sorted({p.stem for p in xml_dir.glob("*.xml")} |
                  {p.stem for p in pdf_dir.glob("*.pdf")})
@@ -391,6 +395,7 @@ def load_texts(data_dir: str = "data", split: str = "train", use_cache: bool = T
         raise FileNotFoundError(f"No articles found in {base / split}")
 
     texts = {}
+    # read each article
     for i, aid in enumerate(ids, 1):
         xml_path, pdf_path = xml_dir / f"{aid}.xml", pdf_dir / f"{aid}.pdf"
         plain, linked = _read_xml(xml_path)
@@ -427,6 +432,7 @@ REPO_PREFIXES = {
 }
 
 
+# DOI pattern
 NEW_DOI_REGEX = re.compile(
     r"\b(10\.\d{4,9}/[^\s\"<>|\\^`{}\[\]]+)", re.IGNORECASE)
 
@@ -466,6 +472,7 @@ def _clean_doi(doi: str) -> str:
     doi = re.split(r"(?i)(?:https?:|doi:|&|;|,)", doi)[0]
     doi = re.sub(r"(?<=[^/.])10\.\d{4,5}/.*$", "", doi)
     doi = doi.rstrip(".:/'\"’”*")
+    # remove extra brackets
     while doi.endswith(")") and doi.count("(") < doi.count(")"):
         doi = doi[:-1].rstrip(".,;:")
     return doi.lower()
@@ -475,24 +482,30 @@ def _clean_doi(doi: str) -> str:
 def find_ids(text: str, article_id: str) -> set:
     if not text:
         return set()
+    # clean hidden characters
     text = re.sub(r"[\u200b\u200c\u200d\ufeff\u00ad]", "", text)
     text = re.sub(r"[\u2010\u2011]", "-", text)
+    # join broken DOIs
     text = re.sub(r"(10\.\d{4,9}/)\s+", r"\1", text)
     text = re.sub(
         r"(?i)(10\.\d{4,9}/(?:dryad|zenodo|pangaea|icpsr|dvn|dl)[./]?)\s+(?=[a-z0-9])", r"\1", text)
     own = article_id.replace("_", "/", 1).lower()
     found = set()
+    # DOIs of data repositories
     for m in NEW_DOI_REGEX.finditer(text):
         doi = _clean_doi(m.group(1))
         prefix, _, suffix = doi.partition("/")
         is_review = prefix == "10.5256" and re.search(r"\.r\d+$", doi)
         if prefix in REPO_PREFIXES and len(suffix) >= 2 and not doi.startswith(own) and not is_review:
             found.add(f"https://doi.org/{doi}")
+    # other IDs
     no_doi = NEW_DOI_REGEX.sub(" ", text)
     found.update(m.group(1) for m in SAFE_ACCESSION.finditer(no_doi))
+    # short IDs
     for gate, pattern in GATED_ACCESSION:
         if gate.search(text):
             found.update(m.group(1) for m in pattern.finditer(no_doi))
+    # PDB codes
     for trig in PDB_TRIGGER.finditer(no_doi):
         pos = trig.end()
         while (m := PDB_CODE.match(no_doi, pos)):
@@ -613,7 +626,9 @@ def build_rows(texts: dict, pairs, method: str = "new") -> pd.DataFrame:
             }
         active_text = main
         active_sec = stats[aid]["main_sec"]
+        # text around the ID
         ctx = extract_context_features(main, ds)
+        # if not in XML, look in PDF
         if method == "new" and ctx["mention_count"] == 0 and info["pdf"]:
             ctx = extract_context_features(info["pdf"], ds)
             active_text = info["pdf"]
@@ -648,6 +663,7 @@ def id_family(dataset_id: str) -> str:
     doi = re.match(r"https://doi\.org/(10\.\d+)", dataset_id)
     if doi:
         return doi.group(1)
+    # letters at the start of the ID
     letters = re.match(r"[A-Za-z_-]*", dataset_id).group(0).strip("_-")
     return letters or "digits"
 
@@ -666,10 +682,12 @@ def add_features(cands: pd.DataFrame) -> pd.DataFrame:
         "dataset_id"].transform("size")
     total_counts = df.groupby("article_id")["dataset_id"].transform("size")
 
+    # counts in the article
     df["n_same_family"] = np.log1p(fam_counts)
     df["n_total_cands"] = np.log1p(total_counts)
     df["family_share"] = fam_counts / total_counts.clip(lower=1)
 
+    # cue words
     ctx_series = df["context_text"].fillna("")
     df["primary_cue_count"] = ctx_series.map(
         lambda s: len(PRIMARY_CUE_RE.findall(s)))
@@ -687,6 +705,7 @@ def add_targets(cands: pd.DataFrame, labels: pd.DataFrame) -> pd.DataFrame:
     answers = {(a, d): t for a, d, t in zip(
         valid["article_id"], valid["dataset_id"], valid["type"])}
     df = cands.copy()
+    # not in labels = Not_Dataset
     df["type"] = [answers.get(pair, "Not_Dataset")
                   for pair in zip(df["article_id"], df["dataset_id"])]
     return df
