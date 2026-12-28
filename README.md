@@ -72,7 +72,7 @@ from src.utils import save_submission
 
 1. **Clone and open the repository:**
    - Open VS Code, press `Ctrl + Shift + P`, run **`Git: Clone`** or press on clone git repository... option and enter:
-     `https://github.com/Burhan-Unal/GROUP29_CENG313.git` 
+     `https://github.com/ceng313-2026/GROUP29_CENG313.git` 
    - Open the cloned `GROUP29_CENG313` folder when prompted.
 
 2. **Create a virtual environment & install dependencies:**
@@ -100,7 +100,7 @@ from src.utils import save_submission
 
 1. **Clone the repository and set up the virtual environment:**
    ```powershell
-   git clone https://github.com/Burhan-Unal/GROUP29_CENG313.git
+   git clone https://github.com/ceng313-2026/GROUP29_CENG313.git
    cd GROUP29_CENG313
 
    # Create and activate virtual environment
